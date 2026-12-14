@@ -268,55 +268,97 @@ function doGet(e) {
       return createJsonResponse({ success: false, message: 'Thiếu Folder ID thư mục Google Drive.' });
     }
 
-    var folder = DriveApp.getFolderById(folderId);
-    var files = folder.getFiles();
+    var rootFolder = DriveApp.getFolderById(folderId);
     var list = [];
+    var folderList = [];
 
-    while (files.hasNext()) {
-      var file = files.next();
+    // 1. Đọc các file nằm ở thư mục gốc (tiền tố [Môn])
+    var rootFiles = rootFolder.getFiles();
+    while (rootFiles.hasNext()) {
+      var file = rootFiles.next();
       if (file.isTrashed()) continue;
+      var parsed = parseDriveFile(file, null, null);
+      if (parsed) list.push(parsed);
+    }
 
-      var rawName = file.getName();
-      var lower = rawName.toLowerCase();
-      var type = '';
-      if (lower.endsWith('.pdf')) {
-        type = 'pdf';
-      } else if (lower.endsWith('.doc') || lower.endsWith('.docx')) {
-        type = 'word';
-      } else {
-        continue;
+    // 2. Đọc các thư mục con dạng "[Môn] Tên thư mục" và các file bên trong
+    var subFolders = rootFolder.getFolders();
+    while (subFolders.hasNext()) {
+      var sub = subFolders.next();
+      if (sub.isTrashed()) continue;
+
+      var rawFolderName = sub.getName();
+      var fSubject = 'Ngữ văn';
+      var fName = rawFolderName;
+      var fMatch = rawFolderName.match(/^\[([^\]]+)\]\s*(.+)$/);
+      if (fMatch) {
+        fSubject = fMatch[1].trim();
+        fName = fMatch[2].trim();
       }
 
-      // Tự đọc tiền tố [Tên Môn] trong tên file
-      var subject = 'Ngữ văn';
-      var displayName = rawName;
-      var match = rawName.match(/^\[([^\]]+)\]\s*(.+)$/);
-      if (match) {
-        subject = match[1].trim();
-        displayName = match[2].trim();
-      }
-
-      var fileId = file.getId();
-      list.push({
-        id: fileId,
-        name: displayName,
-        rawName: rawName,
-        type: type,
-        subject: subject,
-        size: formatBytes(file.getSize()),
-        updatedAt: Utilities.formatDate(file.getLastUpdated(), 'GMT+7', 'dd/MM/yyyy HH:mm'),
-        timestamp: file.getLastUpdated().getTime(),
-        viewUrl: file.getUrl(),
-        previewUrl: 'https://drive.google.com/file/d/' + fileId + '/preview',
-        downloadUrl: 'https://drive.google.com/uc?export=download&id=' + fileId
+      var subId = sub.getId();
+      folderList.push({
+        id: subId,
+        name: fName,
+        subject: fSubject,
+        rawName: rawFolderName
       });
+
+      var subFiles = sub.getFiles();
+      while (subFiles.hasNext()) {
+        var sf = subFiles.next();
+        if (sf.isTrashed()) continue;
+        var parsedSub = parseDriveFile(sf, fSubject, { id: subId, name: fName });
+        if (parsedSub) list.push(parsedSub);
+      }
     }
 
     list.sort(function(a, b) { return b.timestamp - a.timestamp; });
-    return createJsonResponse({ success: true, files: list });
+    folderList.sort(function(a, b) { return a.name.localeCompare(b.name); });
+    return createJsonResponse({ success: true, files: list, folders: folderList });
   } catch (err) {
     return createJsonResponse({ success: false, message: 'Lỗi đọc Drive: ' + err.toString() });
   }
+}
+
+function parseDriveFile(file, forcedSubject, folderInfo) {
+  var rawName = file.getName();
+  var lower = rawName.toLowerCase();
+  var type = '';
+  if (lower.endsWith('.pdf')) {
+    type = 'pdf';
+  } else if (lower.endsWith('.doc') || lower.endsWith('.docx')) {
+    type = 'word';
+  } else {
+    return null;
+  }
+
+  var subject = forcedSubject || 'Ngữ văn';
+  var displayName = rawName;
+  if (!forcedSubject) {
+    var match = rawName.match(/^\[([^\]]+)\]\s*(.+)$/);
+    if (match) {
+      subject = match[1].trim();
+      displayName = match[2].trim();
+    }
+  }
+
+  var fileId = file.getId();
+  return {
+    id: fileId,
+    name: displayName,
+    rawName: rawName,
+    type: type,
+    subject: subject,
+    folderId: folderInfo ? folderInfo.id : '',
+    folderName: folderInfo ? folderInfo.name : '',
+    size: formatBytes(file.getSize()),
+    updatedAt: Utilities.formatDate(file.getLastUpdated(), 'GMT+7', 'dd/MM/yyyy HH:mm'),
+    timestamp: file.getLastUpdated().getTime(),
+    viewUrl: file.getUrl(),
+    previewUrl: 'https://drive.google.com/file/d/' + fileId + '/preview',
+    downloadUrl: 'https://drive.google.com/uc?export=download&id=' + fileId
+  };
 }
 
 function doPost(e) {
@@ -328,48 +370,93 @@ function doPost(e) {
     var data = JSON.parse(e.postData.contents);
     var action = data.action || '';
 
+    if (action === 'createFolder') {
+      var rootId = String(data.folderId || '').trim();
+      var fSubject = String(data.subject || 'Ngữ văn').trim();
+      var fName = String(data.folderName || '').trim();
+      if (!rootId || !fName) {
+        return createJsonResponse({ success: false, message: 'Thiếu Folder ID hoặc tên thư mục.' });
+      }
+      var root = DriveApp.getFolderById(rootId);
+      var targetRawName = '[' + fSubject + '] ' + fName;
+      var existing = root.getFoldersByName(targetRawName);
+      var subFolder = existing.hasNext() ? existing.next() : root.createFolder(targetRawName);
+
+      return createJsonResponse({
+        success: true,
+        folder: {
+          id: subFolder.getId(),
+          name: fName,
+          subject: fSubject,
+          rawName: targetRawName
+        },
+        message: 'Đã tạo thư mục trên Google Drive!'
+      });
+    }
+
     if (action === 'upload') {
       var folderId = String(data.folderId || '').trim();
       if (!folderId) {
         return createJsonResponse({ success: false, message: 'Thiếu Folder ID.' });
       }
-      var folder = DriveApp.getFolderById(folderId);
+      var rootFolder = DriveApp.getFolderById(folderId);
       var subject = String(data.subject || 'Ngữ văn').trim();
       var cleanName = String(data.fileName || 'tai-lieu.pdf').replace(/^\[[^\]]+\]\s*/, '');
+      var targetFolder = rootFolder;
       var finalName = '[' + subject + '] ' + cleanName;
+      var folderInfo = null;
+
+      if (data.subFolderId) {
+        targetFolder = DriveApp.getFolderById(String(data.subFolderId).trim());
+        finalName = cleanName;
+        folderInfo = { id: targetFolder.getId(), name: String(data.subFolderName || '') };
+      } else if (data.subFolderName) {
+        var subRaw = '[' + subject + '] ' + String(data.subFolderName).trim();
+        var iter = rootFolder.getFoldersByName(subRaw);
+        targetFolder = iter.hasNext() ? iter.next() : rootFolder.createFolder(subRaw);
+        finalName = cleanName;
+        folderInfo = { id: targetFolder.getId(), name: String(data.subFolderName).trim() };
+      }
 
       var decoded = Utilities.base64Decode(data.base64);
       var mimeType = data.mimeType || 'application/octet-stream';
       var blob = Utilities.newBlob(decoded, mimeType, finalName);
-      var created = folder.createFile(blob);
+      var created = targetFolder.createFile(blob);
 
-      var fileId = created.getId();
-      var lower = cleanName.toLowerCase();
-      var fileObj = {
-        id: fileId,
-        name: cleanName,
-        rawName: finalName,
-        type: lower.endsWith('.pdf') ? 'pdf' : 'word',
-        subject: subject,
-        size: formatBytes(created.getSize()),
-        updatedAt: Utilities.formatDate(created.getLastUpdated(), 'GMT+7', 'dd/MM/yyyy HH:mm'),
-        timestamp: created.getLastUpdated().getTime(),
-        viewUrl: created.getUrl(),
-        previewUrl: 'https://drive.google.com/file/d/' + fileId + '/preview',
-        downloadUrl: 'https://drive.google.com/uc?export=download&id=' + fileId
-      };
+      var fileObj = parseDriveFile(created, subject, folderInfo);
+      return createJsonResponse({ success: true, file: fileObj, folder: folderInfo ? { id: folderInfo.id, name: folderInfo.name, subject: subject } : null, message: 'Tải lên Google Drive thành công!' });
+    }
 
-      return createJsonResponse({ success: true, file: fileObj, message: 'Tải lên Google Drive thành công!' });
+    if (action === 'rename') {
+      var targetId = String(data.fileId || '').trim();
+      var newName = String(data.newName || '').trim();
+      var subject = String(data.subject || 'Ngữ văn').trim();
+      var inFolder = Boolean(data.inFolder);
+      if (!targetId || !newName) {
+        return createJsonResponse({ success: false, message: 'Thiếu ID tệp hoặc tên mới.' });
+      }
+      var fileToRename = DriveApp.getFileById(targetId);
+      var finalRename = inFolder ? newName : ('[' + subject + '] ' + newName);
+      fileToRename.setName(finalRename);
+      return createJsonResponse({ success: true, name: newName, rawName: finalRename, message: 'Đã đổi tên tệp trên Google Drive!' });
     }
 
     if (action === 'delete') {
-      var targetId = String(data.fileId || '').trim();
-      if (!targetId) {
+      var delId = String(data.fileId || '').trim();
+      if (!delId) {
         return createJsonResponse({ success: false, message: 'Thiếu ID tệp cần xóa.' });
       }
-      var targetFile = DriveApp.getFileById(targetId);
-      targetFile.setTrashed(true);
+      DriveApp.getFileById(delId).setTrashed(true);
       return createJsonResponse({ success: true, message: 'Đã chuyển tệp vào Thùng rác Google Drive.' });
+    }
+
+    if (action === 'deleteFolder') {
+      var delFolderId = String(data.targetFolderId || '').trim();
+      if (!delFolderId) {
+        return createJsonResponse({ success: false, message: 'Thiếu ID thư mục cần xóa.' });
+      }
+      DriveApp.getFolderById(delFolderId).setTrashed(true);
+      return createJsonResponse({ success: true, message: 'Đã chuyển thư mục vào Thùng rác Google Drive.' });
     }
 
     return createJsonResponse({ success: false, message: 'Hành động không hợp lệ: ' + action });
@@ -472,6 +559,38 @@ function createJsonResponse(obj) {
         <span id="totalCountLabel" class="text-xs font-semibold text-muted">0 tài liệu</span>
       </div>
       <div id="subjectBar" class="flex items-center flex-wrap gap-2"></div>
+    </section>
+
+    <!-- Khu vực Thư mục & Breadcrumb -->
+    <section id="folderSection" class="glass-card rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
+      <!-- Khi đang ở ngoài thư mục: hiện tiêu đề + nút Tạo thư mục -->
+      <div id="folderHeaderRow" class="flex items-center justify-between gap-2 flex-wrap">
+        <div class="flex items-center gap-2">
+          <span class="text-base">📁</span>
+          <h2 id="folderSectionTitle" class="text-xs font-bold uppercase tracking-wider text-muted">Thư mục</h2>
+        </div>
+        <button type="button" onclick="openCreateFolderModal()" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold btn-soft transition cursor-pointer">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4"></path>
+          </svg>
+          <span>Tạo thư mục</span>
+        </button>
+      </div>
+
+      <!-- Breadcrumb khi đang mở 1 thư mục -->
+      <div id="folderBreadcrumb" class="hidden items-center justify-between gap-2 flex-wrap">
+        <div class="flex items-center gap-2 flex-wrap text-sm">
+          <button type="button" onclick="exitFolder()" class="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold btn-soft transition cursor-pointer">
+            ← Quay lại
+          </button>
+          <span id="breadcrumbSubject" class="text-xs font-semibold text-muted"></span>
+          <span class="text-muted">›</span>
+          <span id="breadcrumbFolderName" class="text-sm font-bold flex items-center gap-1.5"></span>
+        </div>
+      </div>
+
+      <!-- Danh sách thẻ thư mục -->
+      <div id="folderGrid" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5"></div>
     </section>
 
     <!-- Tìm kiếm & Bộ lọc định dạng -->
@@ -604,9 +723,18 @@ function createJsonResponse(obj) {
           </div>
         </div>
 
+        <!-- Đổi tên file trước khi tải lên -->
+        <div id="uploadRenameGroup" class="hidden">
+          <label for="uploadFileNameInput" class="block text-sm font-semibold mb-1.5">Đổi tên file trước khi tải lên</label>
+          <div class="flex items-stretch">
+            <input type="text" id="uploadFileNameInput" placeholder="Nhập tên tài liệu..." class="flex-1 px-3.5 py-2.5 text-sm rounded-l-xl theme-input border-r-0">
+            <span id="uploadFileExt" class="inline-flex items-center px-3.5 text-xs font-bold rounded-r-xl surface-soft text-muted select-none">.pdf</span>
+          </div>
+        </div>
+
         <div>
           <label for="subjectSelect" class="block text-sm font-semibold mb-1.5">Chọn môn học</label>
-          <select id="subjectSelect" onchange="toggleCustomSubject()" class="w-full px-3.5 py-2.5 text-sm rounded-xl theme-input">
+          <select id="subjectSelect" onchange="onUploadSubjectChange()" class="w-full px-3.5 py-2.5 text-sm rounded-xl theme-input">
             <option value="Ngữ văn">Ngữ văn</option>
             <option value="Toán">Toán</option>
             <option value="Tiếng Anh">Tiếng Anh</option>
@@ -620,7 +748,22 @@ function createJsonResponse(obj) {
             <option value="Khác">Khác</option>
             <option value="__custom__">+ Tự nhập tên môn mới...</option>
           </select>
-          <input type="text" id="customSubjectInput" placeholder="Nhập tên môn học mới..." class="hidden mt-2 w-full px-3.5 py-2 text-sm rounded-xl theme-input">
+          <input type="text" id="customSubjectInput" oninput="populateUploadFolderSelect()" placeholder="Nhập tên môn học mới..." class="hidden mt-2 w-full px-3.5 py-2 text-sm rounded-xl theme-input">
+        </div>
+
+        <!-- Chọn thư mục trong môn học -->
+        <div>
+          <div class="flex items-center justify-between mb-1.5">
+            <label for="uploadFolderSelect" class="block text-sm font-semibold">Lưu vào thư mục</label>
+            <button type="button" onclick="toggleQuickFolderInput()" class="text-xs font-semibold hover:underline cursor-pointer" style="color: var(--accent-text);">+ Tạo nhanh thư mục</button>
+          </div>
+          <select id="uploadFolderSelect" class="w-full px-3.5 py-2.5 text-sm rounded-xl theme-input">
+            <option value="">Ngoài thư mục (Gốc môn học)</option>
+          </select>
+          <div id="quickFolderBox" class="hidden mt-2 flex gap-2">
+            <input type="text" id="quickFolderNameInput" placeholder="Tên thư mục mới..." class="flex-1 px-3 py-2 text-xs rounded-xl theme-input">
+            <button type="button" onclick="createQuickFolderInUpload()" class="px-3 py-2 rounded-xl text-xs font-semibold btn-accent cursor-pointer shrink-0">Tạo</button>
+          </div>
         </div>
 
         <div id="uploadProgressBox" class="hidden rounded-xl p-3 flex items-center gap-3 badge-accent">
@@ -685,6 +828,74 @@ function createJsonResponse(obj) {
     </div>
   </div>
 
+  <!-- ==================== 3B. MODAL TẠO THƯ MỤC MỚI ==================== -->
+  <div id="createFolderModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/50 backdrop-blur-sm p-4">
+    <div class="surface-box rounded-2xl shadow-2xl max-w-md w-full overflow-hidden">
+      <div class="px-6 py-4 border-b flex items-center justify-between" style="border-color: var(--border-color); background: var(--surface-soft);">
+        <h2 class="text-base font-bold">📁 Tạo thư mục mới</h2>
+        <button type="button" onclick="closeCreateFolderModal()" class="p-1.5 rounded-lg btn-soft cursor-pointer">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
+          </svg>
+        </button>
+      </div>
+      <div class="p-6 space-y-4">
+        <div>
+          <label for="newFolderSubject" class="block text-sm font-semibold mb-1.5">Thuộc môn học</label>
+          <select id="newFolderSubject" class="w-full px-3.5 py-2.5 text-sm rounded-xl theme-input">
+            <option value="Ngữ văn">Ngữ văn</option>
+            <option value="Toán">Toán</option>
+            <option value="Tiếng Anh">Tiếng Anh</option>
+            <option value="Vật lí">Vật lí</option>
+            <option value="Hóa học">Hóa học</option>
+            <option value="Sinh học">Sinh học</option>
+            <option value="Lịch sử">Lịch sử</option>
+            <option value="Địa lí">Địa lí</option>
+            <option value="Tin học">Tin học</option>
+            <option value="GDCD">GDCD</option>
+            <option value="Khác">Khác</option>
+          </select>
+        </div>
+        <div>
+          <label for="newFolderNameInput" class="block text-sm font-semibold mb-1.5">Tên thư mục</label>
+          <input type="text" id="newFolderNameInput" placeholder="Ví dụ: Đề cương ôn thi, Nghị luận xã hội..." class="w-full px-3.5 py-2.5 text-sm rounded-xl theme-input">
+        </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button type="button" onclick="closeCreateFolderModal()" class="px-4 py-2 rounded-xl text-sm font-medium btn-soft cursor-pointer">Hủy</button>
+          <button type="button" id="submitCreateFolderBtn" onclick="handleCreateFolder()" class="px-5 py-2 rounded-xl text-sm font-semibold btn-accent cursor-pointer">Tạo thư mục</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 3C. MODAL ĐỔI TÊN FILE ĐÃ TẢI ==================== -->
+  <div id="renameModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/50 backdrop-blur-sm p-4">
+    <div class="surface-box rounded-2xl shadow-2xl max-w-md w-full overflow-hidden">
+      <div class="px-6 py-4 border-b flex items-center justify-between" style="border-color: var(--border-color); background: var(--surface-soft);">
+        <h2 class="text-base font-bold">✏️ Đổi tên tài liệu</h2>
+        <button type="button" onclick="closeRenameModal()" class="p-1.5 rounded-lg btn-soft cursor-pointer">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
+          </svg>
+        </button>
+      </div>
+      <div class="p-6 space-y-4">
+        <div>
+          <label for="renameFileInput" class="block text-sm font-semibold mb-1.5">Tên mới</label>
+          <div class="flex items-stretch">
+            <input type="text" id="renameFileInput" placeholder="Nhập tên mới cho file..." class="flex-1 px-3.5 py-2.5 text-sm rounded-l-xl theme-input border-r-0">
+            <span id="renameFileExt" class="inline-flex items-center px-3.5 text-xs font-bold rounded-r-xl surface-soft text-muted select-none">.pdf</span>
+          </div>
+          <p class="text-xs text-muted mt-1.5">Phần đuôi định dạng file được giữ cố định để không bị lỗi khi mở.</p>
+        </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button type="button" onclick="closeRenameModal()" class="px-4 py-2 rounded-xl text-sm font-medium btn-soft cursor-pointer">Hủy</button>
+          <button type="button" id="submitRenameBtn" onclick="handleRenameFile()" class="px-5 py-2 rounded-xl text-sm font-semibold btn-accent cursor-pointer">Lưu tên mới</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- ==================== 4. MODAL XÁC NHẬN XÓA 2 BƯỚC AN TOÀN ==================== -->
   <div id="deleteModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/55 backdrop-blur-sm p-4">
     <div class="surface-box rounded-2xl shadow-2xl max-w-md w-full p-6 space-y-4">
@@ -731,6 +942,7 @@ function createJsonResponse(obj) {
     // ==================== CONSTANTS & STATE ====================
     const CONFIG_KEY = 'lop9_drive_hub_config_v4';
     const THEME_KEY = 'lop9_drive_hub_theme_v4';
+    const FOLDERS_KEY = 'lop9_drive_hub_folders_v4';
 
     const DEFAULT_SUBJECTS = [
       'Ngữ văn', 'Toán', 'Tiếng Anh', 'Vật lí', 'Hóa học',
@@ -760,12 +972,20 @@ function createJsonResponse(obj) {
 
     let config = { mode: 'local', driveUrl: '', folderId: '', scriptUrl: '' };
     let allFiles = [];
+    let allFolders = [];
     let currentSubject = 'all';
+    let currentFolder = null; // { id, name, subject } hoặc null
     let currentFormat = 'all';
     let selectedFile = null;
+    let selectedFileExt = '';
 
-    // State Xóa 2 bước
+    // State Đổi tên
+    let pendingRenameId = null;
+    let pendingRenameExt = '';
+
+    // State Xóa 2 bước (file hoặc folder)
     let pendingDeleteId = null;
+    let pendingDeleteType = 'file'; // 'file' | 'folder'
     let deleteStep = 1;
 
     // State PDF.js
@@ -982,9 +1202,12 @@ function createJsonResponse(obj) {
         config = { mode: 'drive', driveUrl, folderId, scriptUrl };
         localStorage.setItem(CONFIG_KEY, JSON.stringify(config));
         allFiles = data.files || [];
+        allFolders = data.folders || [];
+        currentFolder = null;
 
         updateStatusUI();
         renderSubjectBar();
+        renderFolderSection();
         renderFiles();
         closeSetupModal();
         showToast('Kết nối Google Drive thành công! Đã đồng bộ ' + allFiles.length + ' tài liệu.', 'success');
@@ -1032,7 +1255,9 @@ function createJsonResponse(obj) {
       if (config.mode === 'local') {
         try {
           allFiles = await getAllLocalFiles();
+          allFolders = loadLocalFolders();
           renderSubjectBar();
+          renderFolderSection();
           renderFiles();
           if (isManualRefresh) showToast('Đã làm mới danh sách cục bộ.', 'info');
         } catch (err) {
@@ -1062,7 +1287,12 @@ function createJsonResponse(obj) {
         if (!data.success) throw new Error(data.message || 'Không thể tải danh sách từ Drive.');
 
         allFiles = data.files || [];
+        allFolders = data.folders || [];
+        if (currentFolder && !allFolders.some(f => f.id === currentFolder.id)) {
+          currentFolder = null;
+        }
         renderSubjectBar();
+        renderFolderSection();
         renderFiles();
         if (isManualRefresh) showToast('Đã đồng bộ ' + allFiles.length + ' tài liệu từ Google Drive.', 'success');
       } catch (err) {
@@ -1123,8 +1353,165 @@ function createJsonResponse(obj) {
 
     function setSubjectFilter(subject) {
       currentSubject = subject;
+      currentFolder = null;
       renderSubjectBar();
+      renderFolderSection();
       renderFiles();
+    }
+
+    // ==================== QUẢN LÝ THƯ MỤC ====================
+    function loadLocalFolders() {
+      try {
+        return JSON.parse(localStorage.getItem(FOLDERS_KEY) || '[]');
+      } catch (e) {
+        return [];
+      }
+    }
+
+    function saveLocalFolders(folders) {
+      localStorage.setItem(FOLDERS_KEY, JSON.stringify(folders));
+    }
+
+    function renderFolderSection() {
+      const headerRow = document.getElementById('folderHeaderRow');
+      const breadcrumb = document.getElementById('folderBreadcrumb');
+      const grid = document.getElementById('folderGrid');
+      const titleEl = document.getElementById('folderSectionTitle');
+
+      // Nếu đang ở bên trong 1 thư mục -> Hiện Breadcrumb
+      if (currentFolder) {
+        headerRow.classList.add('hidden');
+        breadcrumb.classList.remove('hidden');
+        breadcrumb.classList.add('flex');
+        document.getElementById('breadcrumbSubject').textContent = currentFolder.subject;
+        document.getElementById('breadcrumbFolderName').textContent = '📁 ' + currentFolder.name;
+        grid.classList.add('hidden');
+        return;
+      }
+
+      // Đang ở ngoài thư mục
+      headerRow.classList.remove('hidden');
+      breadcrumb.classList.add('hidden');
+      breadcrumb.classList.remove('flex');
+      grid.classList.remove('hidden');
+
+      titleEl.textContent = currentSubject === 'all'
+        ? 'Thư mục tất cả các môn'
+        : 'Thư mục môn ' + currentSubject;
+
+      const visibleFolders = allFolders.filter(f => currentSubject === 'all' || f.subject === currentSubject);
+
+      if (visibleFolders.length === 0) {
+        grid.innerHTML = `<p class="text-xs text-muted col-span-full py-1">Chưa có thư mục nào${currentSubject !== 'all' ? ' trong môn ' + escapeHtml(currentSubject) : ''}. Bấm <strong>+ Tạo thư mục</strong> để phân loại tài liệu gọn gàng hơn.</p>`;
+        return;
+      }
+
+      grid.innerHTML = visibleFolders.map(folder => {
+        const count = allFiles.filter(f => (f.folderId && f.folderId === folder.id) || (!f.folderId && f.folderName === folder.name && f.subject === folder.subject)).length;
+        return `
+          <div class="surface-soft rounded-xl p-3 flex items-center justify-between gap-2 hover:shadow-sm transition group">
+            <button type="button" onclick="enterFolder('${escapeAttr(folder.id)}')" class="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer">
+              <span class="text-xl shrink-0">📁</span>
+              <div class="min-w-0">
+                <p class="text-sm font-semibold truncate group-hover:underline">${escapeHtml(folder.name)}</p>
+                <p class="text-[11px] text-muted truncate">
+                  ${currentSubject === 'all' ? escapeHtml(folder.subject) + ' • ' : ''}${count} tài liệu
+                </p>
+              </div>
+            </button>
+            <button type="button" onclick="openDeleteModal('${escapeAttr(folder.id)}', 'folder')" title="Xóa thư mục" class="p-1.5 rounded-lg text-red-500 hover:bg-red-50 transition shrink-0 cursor-pointer">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path>
+              </svg>
+            </button>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function enterFolder(folderId) {
+      const found = allFolders.find(f => f.id === folderId);
+      if (!found) return;
+      currentFolder = found;
+      renderFolderSection();
+      renderFiles();
+    }
+
+    function exitFolder() {
+      currentFolder = null;
+      renderFolderSection();
+      renderFiles();
+    }
+
+    function openCreateFolderModal() {
+      const sel = document.getElementById('newFolderSubject');
+      if (currentSubject !== 'all' && DEFAULT_SUBJECTS.includes(currentSubject)) {
+        sel.value = currentSubject;
+      }
+      document.getElementById('newFolderNameInput').value = '';
+      showModal('createFolderModal');
+      setTimeout(() => document.getElementById('newFolderNameInput').focus(), 100);
+    }
+
+    function closeCreateFolderModal() {
+      hideModal('createFolderModal');
+    }
+
+    async function handleCreateFolder() {
+      const subject = document.getElementById('newFolderSubject').value;
+      const name = document.getElementById('newFolderNameInput').value.trim();
+      if (!name) {
+        showToast('Vui lòng nhập tên thư mục.', 'error');
+        return;
+      }
+
+      const exists = allFolders.some(f => f.subject === subject && f.name.toLowerCase() === name.toLowerCase());
+      if (exists) {
+        showToast('Thư mục này đã tồn tại trong môn ' + subject + '.', 'error');
+        return;
+      }
+
+      const btn = document.getElementById('submitCreateFolderBtn');
+      btn.disabled = true;
+      btn.textContent = 'Đang tạo...';
+
+      try {
+        if (config.mode === 'local') {
+          const newFolder = { id: 'folder-' + Date.now(), name, subject };
+          allFolders.push(newFolder);
+          saveLocalFolders(allFolders);
+          renderFolderSection();
+          closeCreateFolderModal();
+          showToast('Đã tạo thư mục "' + name + '"!', 'success');
+        } else {
+          const res = await fetch(config.scriptUrl, {
+            method: 'POST',
+            redirect: 'follow',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({
+              action: 'createFolder',
+              folderId: config.folderId,
+              subject: subject,
+              folderName: name
+            })
+          });
+          if (!res.ok) throw new Error('Mã lỗi HTTP ' + res.status);
+          const data = await res.json();
+          if (!data.success) throw new Error(data.message || 'Không thể tạo thư mục trên Drive.');
+
+          if (data.folder) {
+            allFolders.push(data.folder);
+          }
+          renderFolderSection();
+          closeCreateFolderModal();
+          showToast('Đã tạo thư mục "' + name + '" trên Google Drive!', 'success');
+        }
+      } catch (err) {
+        showToast('Lỗi tạo thư mục: ' + err.message, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Tạo thư mục';
+      }
     }
 
     function setFormatFilter(format, btn) {
@@ -1158,13 +1545,20 @@ function createJsonResponse(obj) {
         const matchSubj = currentSubject === 'all' || (f.subject || 'Ngữ văn') === currentSubject;
         const matchFmt = currentFormat === 'all' || f.type === currentFormat;
         const matchSearch = f.name.toLowerCase().includes(keyword);
-        return matchSubj && matchFmt && matchSearch;
+        let matchFolder = true;
+        if (currentFolder) {
+          matchFolder = (f.folderId && f.folderId === currentFolder.id) || (!f.folderId && f.folderName === currentFolder.name && f.subject === currentFolder.subject);
+        } else if (!keyword) {
+          // Khi ở ngoài thư mục và không tìm kiếm: chỉ hiện file ở gốc (không nằm trong thư mục con)
+          matchFolder = !f.folderId && !f.folderName;
+        }
+        return matchSubj && matchFmt && matchSearch && matchFolder;
       });
 
       if (filtered.length === 0) {
         listEl.innerHTML = `
           <div class="glass-card rounded-2xl p-10 text-center text-muted">
-            <p class="text-sm font-medium">Không tìm thấy tài liệu nào phù hợp với bộ lọc hiện tại.</p>
+            <p class="text-sm font-medium">${currentFolder ? 'Thư mục này chưa có tài liệu nào.' : 'Không tìm thấy tài liệu nào phù hợp với bộ lọc hiện tại.'}</p>
           </div>
         `;
         return;
@@ -1183,6 +1577,7 @@ function createJsonResponse(obj) {
                 <h3 class="text-sm sm:text-base font-semibold break-words leading-snug">${escapeHtml(f.name)}</h3>
                 <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-1.5 text-xs text-muted">
                   <span class="px-2 py-0.5 rounded-md badge-accent font-semibold">${escapeHtml(f.subject || 'Ngữ văn')}</span>
+                  ${f.folderName ? `<span class="px-2 py-0.5 rounded-md surface-soft font-medium">📁 ${escapeHtml(f.folderName)}</span>` : ''}
                   <span>•</span>
                   <span>${escapeHtml(f.size)}</span>
                   <span>•</span>
@@ -1191,14 +1586,17 @@ function createJsonResponse(obj) {
               </div>
             </div>
 
-            <div class="flex items-center gap-2 shrink-0 self-end sm:self-center">
+            <div class="flex items-center flex-wrap gap-2 shrink-0 self-end sm:self-center">
               <button type="button" onclick="openPreview('${escapeAttr(f.id)}')" class="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-medium btn-soft transition cursor-pointer">
                 Xem
+              </button>
+              <button type="button" onclick="openRenameModal('${escapeAttr(f.id)}')" title="Đổi tên tệp" class="px-3 py-2 rounded-xl text-xs sm:text-sm font-medium btn-soft transition cursor-pointer">
+                ✏️ Đổi tên
               </button>
               <button type="button" onclick="downloadFile('${escapeAttr(f.id)}')" class="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold btn-accent transition cursor-pointer">
                 Tải xuống
               </button>
-              <button type="button" onclick="openDeleteModal('${escapeAttr(f.id)}')" title="Xóa tệp" class="px-3 py-2 rounded-xl text-xs sm:text-sm font-medium text-red-600 bg-red-50 hover:bg-red-100 transition cursor-pointer">
+              <button type="button" onclick="openDeleteModal('${escapeAttr(f.id)}', 'file')" title="Xóa tệp" class="px-3 py-2 rounded-xl text-xs sm:text-sm font-medium text-red-600 bg-red-50 hover:bg-red-100 transition cursor-pointer">
                 Xóa
               </button>
             </div>
@@ -1210,14 +1608,94 @@ function createJsonResponse(obj) {
     // ==================== THÊM / TẢI FILE LÊN ====================
     function openUploadModal() {
       resetUploadForm();
-      if (currentSubject !== 'all' && DEFAULT_SUBJECTS.includes(currentSubject)) {
+      if (currentFolder && DEFAULT_SUBJECTS.includes(currentFolder.subject)) {
+        document.getElementById('subjectSelect').value = currentFolder.subject;
+      } else if (currentSubject !== 'all' && DEFAULT_SUBJECTS.includes(currentSubject)) {
         document.getElementById('subjectSelect').value = currentSubject;
       }
+      populateUploadFolderSelect(currentFolder ? currentFolder.id : '');
       showModal('uploadModal');
     }
 
     function closeUploadModal() {
       hideModal('uploadModal');
+    }
+
+    function onUploadSubjectChange() {
+      toggleCustomSubject();
+      populateUploadFolderSelect('');
+    }
+
+    function populateUploadFolderSelect(preselectId) {
+      const selVal = document.getElementById('subjectSelect').value;
+      const customVal = document.getElementById('customSubjectInput').value.trim();
+      const subj = selVal === '__custom__' ? (customVal || 'Khác') : selVal;
+
+      const folderSelect = document.getElementById('uploadFolderSelect');
+      const matching = allFolders.filter(f => f.subject === subj);
+
+      let html = '<option value="">Ngoài thư mục (Gốc môn học)</option>';
+      matching.forEach(f => {
+        html += `<option value="${escapeAttr(f.id)}">📁 ${escapeHtml(f.name)}</option>`;
+      });
+      folderSelect.innerHTML = html;
+
+      if (preselectId && matching.some(f => f.id === preselectId)) {
+        folderSelect.value = preselectId;
+      }
+    }
+
+    function toggleQuickFolderInput() {
+      const box = document.getElementById('quickFolderBox');
+      box.classList.toggle('hidden');
+      if (!box.classList.contains('hidden')) {
+        document.getElementById('quickFolderNameInput').focus();
+      }
+    }
+
+    async function createQuickFolderInUpload() {
+      const input = document.getElementById('quickFolderNameInput');
+      const name = input.value.trim();
+      if (!name) return showToast('Vui lòng nhập tên thư mục.', 'error');
+
+      const selVal = document.getElementById('subjectSelect').value;
+      const customVal = document.getElementById('customSubjectInput').value.trim();
+      const subject = selVal === '__custom__' ? (customVal || 'Khác') : selVal;
+
+      const exists = allFolders.find(f => f.subject === subject && f.name.toLowerCase() === name.toLowerCase());
+      if (exists) {
+        populateUploadFolderSelect(exists.id);
+        input.value = '';
+        document.getElementById('quickFolderBox').classList.add('hidden');
+        return;
+      }
+
+      try {
+        let createdFolder = null;
+        if (config.mode === 'local') {
+          createdFolder = { id: 'folder-' + Date.now(), name, subject };
+          allFolders.push(createdFolder);
+          saveLocalFolders(allFolders);
+        } else {
+          const res = await fetch(config.scriptUrl, {
+            method: 'POST',
+            redirect: 'follow',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({ action: 'createFolder', folderId: config.folderId, subject, folderName: name })
+          });
+          const data = await res.json();
+          if (!data.success) throw new Error(data.message || 'Lỗi tạo thư mục.');
+          createdFolder = data.folder;
+          allFolders.push(createdFolder);
+        }
+        renderFolderSection();
+        populateUploadFolderSelect(createdFolder.id);
+        input.value = '';
+        document.getElementById('quickFolderBox').classList.add('hidden');
+        showToast('Đã tạo nhanh thư mục "' + name + '"!', 'success');
+      } catch (err) {
+        showToast('Lỗi: ' + err.message, 'error');
+      }
     }
 
     function toggleCustomSubject() {
@@ -1262,18 +1740,33 @@ function createJsonResponse(obj) {
         return;
       }
       selectedFile = file;
+      const split = splitFileName(file.name);
+      selectedFileExt = split.ext;
+
       const label = document.getElementById('selectedFileLabel');
       label.textContent = 'Đã chọn: ' + file.name + ' (' + formatBytes(file.size) + ')';
       label.classList.remove('hidden');
+
+      // Hiện ô đổi tên trước khi tải lên
+      document.getElementById('uploadFileNameInput').value = split.base;
+      document.getElementById('uploadFileExt').textContent = split.ext;
+      document.getElementById('uploadRenameGroup').classList.remove('hidden');
+
       document.getElementById('submitUploadBtn').disabled = false;
     }
 
     async function handleUpload() {
       if (!selectedFile) return;
 
+      const customBase = document.getElementById('uploadFileNameInput').value.trim();
+      const finalFileName = (customBase || splitFileName(selectedFile.name).base) + selectedFileExt;
+
       const selVal = document.getElementById('subjectSelect').value;
       const customVal = document.getElementById('customSubjectInput').value.trim();
       const subject = selVal === '__custom__' ? (customVal || 'Khác') : selVal;
+
+      const chosenFolderId = document.getElementById('uploadFolderSelect').value;
+      const chosenFolderObj = allFolders.find(f => f.id === chosenFolderId) || null;
 
       const btn = document.getElementById('submitUploadBtn');
       const progressBox = document.getElementById('uploadProgressBox');
@@ -1285,7 +1778,7 @@ function createJsonResponse(obj) {
         ? 'Đang tải tài liệu lên Google Drive...'
         : 'Đang lưu tài liệu vào bộ nhớ cục bộ...';
 
-      const isPdf = selectedFile.name.toLowerCase().endsWith('.pdf');
+      const isPdf = finalFileName.toLowerCase().endsWith('.pdf');
       const now = new Date();
       const dateStr =
         String(now.getDate()).padStart(2, '0') + '/' +
@@ -1298,9 +1791,11 @@ function createJsonResponse(obj) {
         if (config.mode === 'local') {
           const record = {
             id: 'local-' + Date.now(),
-            name: selectedFile.name,
+            name: finalFileName,
             type: isPdf ? 'pdf' : 'word',
             subject: subject,
+            folderId: chosenFolderObj ? chosenFolderObj.id : '',
+            folderName: chosenFolderObj ? chosenFolderObj.name : '',
             size: formatBytes(selectedFile.size),
             updatedAt: dateStr,
             timestamp: Date.now(),
@@ -1310,17 +1805,20 @@ function createJsonResponse(obj) {
           await saveLocalFile(record);
           allFiles.unshift(record);
           renderSubjectBar();
+          renderFolderSection();
           renderFiles();
           closeUploadModal();
-          showToast('Đã lưu tài liệu thành công!', 'success');
+          showToast('Đã lưu "' + finalFileName + '" thành công!', 'success');
         } else {
           const base64 = await fileToBase64(selectedFile);
           const payload = {
             action: 'upload',
             folderId: config.folderId,
-            fileName: selectedFile.name,
+            fileName: finalFileName,
             mimeType: selectedFile.type || 'application/octet-stream',
             subject: subject,
+            subFolderId: chosenFolderObj ? chosenFolderObj.id : '',
+            subFolderName: chosenFolderObj ? chosenFolderObj.name : '',
             base64: base64
           };
 
@@ -1338,13 +1836,14 @@ function createJsonResponse(obj) {
           if (data.file) {
             allFiles.unshift(data.file);
             renderSubjectBar();
+            renderFolderSection();
             renderFiles();
           } else {
             await loadFiles(false);
           }
 
           closeUploadModal();
-          showToast('Đã tải tài liệu lên Google Drive thành công!', 'success');
+          showToast('Đã tải "' + finalFileName + '" lên Google Drive!', 'success');
         }
       } catch (err) {
         showToast('Lỗi tải lên: ' + err.message, 'error');
@@ -1355,12 +1854,90 @@ function createJsonResponse(obj) {
 
     function resetUploadForm() {
       selectedFile = null;
+      selectedFileExt = '';
       document.getElementById('fileInput').value = '';
       document.getElementById('selectedFileLabel').classList.add('hidden');
+      document.getElementById('uploadRenameGroup').classList.add('hidden');
+      document.getElementById('uploadFileNameInput').value = '';
       document.getElementById('customSubjectInput').value = '';
       document.getElementById('customSubjectInput').classList.add('hidden');
+      document.getElementById('quickFolderBox').classList.add('hidden');
+      document.getElementById('quickFolderNameInput').value = '';
       document.getElementById('submitUploadBtn').disabled = true;
       document.getElementById('uploadProgressBox').classList.add('hidden');
+    }
+
+    // ==================== ĐỔI TÊN FILE ĐÃ TẢI ====================
+    function openRenameModal(fileId) {
+      const file = allFiles.find(f => f.id === fileId);
+      if (!file) return;
+      const split = splitFileName(file.name);
+      pendingRenameId = fileId;
+      pendingRenameExt = split.ext;
+
+      document.getElementById('renameFileInput').value = split.base;
+      document.getElementById('renameFileExt').textContent = split.ext;
+      showModal('renameModal');
+      setTimeout(() => document.getElementById('renameFileInput').focus(), 100);
+    }
+
+    function closeRenameModal() {
+      pendingRenameId = null;
+      pendingRenameExt = '';
+      hideModal('renameModal');
+    }
+
+    async function handleRenameFile() {
+      if (!pendingRenameId) return;
+      const base = document.getElementById('renameFileInput').value.trim();
+      if (!base) {
+        showToast('Tên file không được để trống.', 'error');
+        return;
+      }
+
+      const file = allFiles.find(f => f.id === pendingRenameId);
+      if (!file) return;
+      const newFullName = base + pendingRenameExt;
+
+      const btn = document.getElementById('submitRenameBtn');
+      btn.disabled = true;
+      btn.textContent = 'Đang lưu...';
+
+      try {
+        if (config.mode === 'local') {
+          file.name = newFullName;
+          await saveLocalFile(file);
+          renderFiles();
+          closeRenameModal();
+          showToast('Đã đổi tên thành "' + newFullName + '"!', 'success');
+        } else {
+          const res = await fetch(config.scriptUrl, {
+            method: 'POST',
+            redirect: 'follow',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({
+              action: 'rename',
+              fileId: file.id,
+              newName: newFullName,
+              subject: file.subject || 'Ngữ văn',
+              inFolder: Boolean(file.folderId || file.folderName)
+            })
+          });
+          if (!res.ok) throw new Error('Mã lỗi HTTP ' + res.status);
+          const data = await res.json();
+          if (!data.success) throw new Error(data.message || 'Không thể đổi tên trên Drive.');
+
+          file.name = newFullName;
+          renderFiles();
+          closeRenameModal();
+          showToast('Đã đổi tên trên Google Drive thành "' + newFullName + '"!', 'success');
+        }
+      } catch (err) {
+        showToast('Lỗi đổi tên: ' + err.message, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Lưu tên mới';
+      }
     }
 
     // ==================== XEM TRƯỚC TÀI LIỆU (PDF.JS + MAMMOTH.JS + DRIVE) ====================
@@ -1535,13 +2112,21 @@ function createJsonResponse(obj) {
     }
 
     // ==================== XÁC NHẬN XÓA 2 BƯỚC AN TOÀN ====================
-    function openDeleteModal(fileId) {
-      const file = allFiles.find(f => f.id === fileId);
-      if (!file) return;
-      pendingDeleteId = fileId;
+    function openDeleteModal(targetId, type = 'file') {
+      pendingDeleteId = targetId;
+      pendingDeleteType = type;
       deleteStep = 1;
 
-      document.getElementById('deleteFileName').textContent = file.name;
+      if (type === 'folder') {
+        const folder = allFolders.find(f => f.id === targetId);
+        if (!folder) return;
+        document.getElementById('deleteFileName').textContent = '📁 ' + folder.name + ' (Môn ' + folder.subject + ')';
+      } else {
+        const file = allFiles.find(f => f.id === targetId);
+        if (!file) return;
+        document.getElementById('deleteFileName').textContent = file.name;
+      }
+
       renderDeleteStepUI();
       showModal('deleteModal');
     }
@@ -1552,14 +2137,19 @@ function createJsonResponse(obj) {
       const desc = document.getElementById('deleteWarningDesc');
       const btn = document.getElementById('deleteNextStepBtn');
       const btnText = document.getElementById('deleteActionText');
+      const isFolder = pendingDeleteType === 'folder';
 
       if (deleteStep === 1) {
-        title.textContent = 'Xác nhận xóa tài liệu';
+        title.textContent = isFolder ? 'Xác nhận xóa thư mục' : 'Xác nhận xóa tài liệu';
         badge.textContent = 'Bước 1/2';
         badge.className = 'px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800';
         desc.textContent = config.mode === 'drive'
-          ? 'Em có chắc muốn xóa tài liệu này? File sẽ bị xóa trên web VÀ tự động chuyển vào Thùng rác (Trash) trên Google Drive.'
-          : 'Em có chắc muốn xóa tài liệu này khỏi bộ nhớ cục bộ của trình duyệt không?';
+          ? (isFolder
+              ? 'Em có chắc muốn xóa thư mục này? Thư mục và toàn bộ file bên trong sẽ được chuyển vào Thùng rác Google Drive.'
+              : 'Em có chắc muốn xóa tài liệu này? File sẽ bị xóa trên web VÀ tự động chuyển vào Thùng rác (Trash) trên Google Drive.')
+          : (isFolder
+              ? 'Em có chắc muốn xóa thư mục này và toàn bộ tài liệu bên trong khỏi trình duyệt không?'
+              : 'Em có chắc muốn xóa tài liệu này khỏi bộ nhớ cục bộ của trình duyệt không?');
         btn.className = 'inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold bg-amber-500 text-white hover:bg-amber-600 transition cursor-pointer';
         btnText.textContent = 'Tiếp tục';
       } else {
@@ -1567,8 +2157,12 @@ function createJsonResponse(obj) {
         badge.textContent = 'Bước 2/2';
         badge.className = 'px-2 py-0.5 rounded-full text-[11px] font-bold bg-red-100 text-red-700';
         desc.textContent = config.mode === 'drive'
-          ? 'Xác nhận lần cuối: Chuyển tệp này vào Thùng rác Google Drive và xóa khỏi danh sách web ngay bây giờ?'
-          : 'Xác nhận lần cuối: Xóa vĩnh viễn tệp này khỏi trình duyệt?';
+          ? (isFolder
+              ? 'Xác nhận lần cuối: Chuyển thư mục này vào Thùng rác Google Drive ngay bây giờ?'
+              : 'Xác nhận lần cuối: Chuyển tệp này vào Thùng rác Google Drive và xóa khỏi danh sách web ngay bây giờ?')
+          : (isFolder
+              ? 'Xác nhận lần cuối: Xóa vĩnh viễn thư mục và các file bên trong?'
+              : 'Xác nhận lần cuối: Xóa vĩnh viễn tệp này khỏi trình duyệt?');
         btn.className = 'inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold bg-red-600 text-white hover:bg-red-700 transition cursor-pointer';
         btnText.textContent = 'Xóa ngay';
       }
@@ -1585,6 +2179,7 @@ function createJsonResponse(obj) {
 
     function closeDeleteModal() {
       pendingDeleteId = null;
+      pendingDeleteType = 'file';
       deleteStep = 1;
       hideModal('deleteModal');
     }
@@ -1592,6 +2187,7 @@ function createJsonResponse(obj) {
     async function executeDelete() {
       if (!pendingDeleteId) return;
       const targetId = pendingDeleteId;
+      const isFolder = pendingDeleteType === 'folder';
 
       const btn = document.getElementById('deleteNextStepBtn');
       const spinner = document.getElementById('deleteSpinner');
@@ -1603,32 +2199,59 @@ function createJsonResponse(obj) {
 
       try {
         if (config.mode === 'local') {
-          await removeLocalFile(targetId);
-          allFiles = allFiles.filter(f => f.id !== targetId);
+          if (isFolder) {
+            const folder = allFolders.find(f => f.id === targetId);
+            allFolders = allFolders.filter(f => f.id !== targetId);
+            saveLocalFolders(allFolders);
+
+            const filesInFolder = allFiles.filter(f => f.folderId === targetId || (folder && !f.folderId && f.folderName === folder.name && f.subject === folder.subject));
+            for (const f of filesInFolder) {
+              await removeLocalFile(f.id);
+            }
+            allFiles = allFiles.filter(f => !filesInFolder.some(del => del.id === f.id));
+            if (currentFolder && currentFolder.id === targetId) currentFolder = null;
+            showToast('Đã xóa thư mục khỏi bộ nhớ cục bộ.', 'success');
+          } else {
+            await removeLocalFile(targetId);
+            allFiles = allFiles.filter(f => f.id !== targetId);
+            showToast('Đã xóa tệp khỏi bộ nhớ cục bộ.', 'success');
+          }
           renderSubjectBar();
+          renderFolderSection();
           renderFiles();
           closeDeleteModal();
-          showToast('Đã xóa tệp khỏi bộ nhớ cục bộ.', 'success');
         } else {
+          const payload = isFolder
+            ? { action: 'deleteFolder', targetFolderId: targetId }
+            : { action: 'delete', fileId: targetId };
+
           const res = await fetch(config.scriptUrl, {
             method: 'POST',
             redirect: 'follow',
             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify({ action: 'delete', fileId: targetId })
+            body: JSON.stringify(payload)
           });
 
           if (!res.ok) throw new Error('Mã lỗi HTTP ' + res.status);
           const data = await res.json();
-          if (!data.success) throw new Error(data.message || 'Không thể xóa tệp trên Google Drive.');
+          if (!data.success) throw new Error(data.message || 'Không thể xóa trên Google Drive.');
 
-          allFiles = allFiles.filter(f => f.id !== targetId);
+          if (isFolder) {
+            allFolders = allFolders.filter(f => f.id !== targetId);
+            allFiles = allFiles.filter(f => f.folderId !== targetId);
+            if (currentFolder && currentFolder.id === targetId) currentFolder = null;
+            showToast('Đã chuyển thư mục vào Thùng rác Google Drive!', 'success');
+          } else {
+            allFiles = allFiles.filter(f => f.id !== targetId);
+            showToast('Đã xóa tệp và chuyển vào Thùng rác Google Drive!', 'success');
+          }
           renderSubjectBar();
+          renderFolderSection();
           renderFiles();
           closeDeleteModal();
-          showToast('Đã xóa tệp và chuyển vào Thùng rác Google Drive!', 'success');
         }
       } catch (err) {
-        showToast('Lỗi khi xóa tệp: ' + err.message, 'error');
+        showToast('Lỗi khi xóa: ' + err.message, 'error');
       } finally {
         btn.disabled = false;
         spinner.classList.add('hidden');
@@ -1637,6 +2260,13 @@ function createJsonResponse(obj) {
     }
 
     // ==================== TIỆN ÍCH CHUNG ====================
+    function splitFileName(fileName) {
+      const str = String(fileName || '');
+      const lastDot = str.lastIndexOf('.');
+      if (lastDot <= 0) return { base: str, ext: '' };
+      return { base: str.slice(0, lastDot), ext: str.slice(lastDot) };
+    }
+
     function showModal(id) {
       const el = document.getElementById(id);
       el.classList.remove('hidden');
